@@ -36,14 +36,13 @@ BOT_USERNAME = os.getenv("BOT_USERNAME", "NOTIFYPhotohub_BOT").strip().lstrip("@
 GROUP_URL = os.getenv("GROUP_URL", "https://t.me/Hodamaewa").strip()
 
 # 1. Private group where you upload/send videos & photos
-PRIVATE_SOURCE_CHAT_ID = 8587134530
+PRIVATE_SOURCE_CHAT_ID = -5325520328
 
 # 2. Public group or channel where post announcements are sent (with photo + caption + buttons)
 PUBLIC_ANNOUNCE_CHAT_ID = "@Hodamaewa"
 
-# Restrict /adminallpost (and optionally uploads) to your Telegram user ID(s)
-# Example: ADMIN_USER_IDS = [123456789]
-ADMIN_USER_IDS = []
+# Restrict /adminallpost (and uploads) to your Telegram user ID(s)
+ADMIN_USER_IDS = [8587134530]
 
 # Delay (in seconds) between posts when sending all posts via /adminallpost
 BULK_POST_DELAY_SECONDS = 1.5
