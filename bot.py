@@ -1,6 +1,8 @@
 import os
 import json
+import time
 import base64
+import threading
 import urllib.parse
 import urllib.request
 import telebot
@@ -33,18 +35,22 @@ SITE_BASE_URL = os.getenv(
 BOT_USERNAME = os.getenv("BOT_USERNAME", "NOTIFYPhotohub_BOT").strip().lstrip("@")
 GROUP_URL = os.getenv("GROUP_URL", "https://t.me/Hodamaewa").strip()
 
-# 1. Private group where you upload/send videos & photos (int chat ID, e.g. -1001234567890)
-# Set to None temporarily if you want to check incoming chat IDs from terminal logs
-PRIVATE_SOURCE_CHAT_ID = None  # Example: -1001234567890
+# 1. Private group where you upload/send videos & photos
+PRIVATE_SOURCE_CHAT_ID = 8587134530
 
 # 2. Public group or channel where post announcements are sent (with photo + caption + buttons)
-# Example: "@Hodamaewa" or -1009876543210
 PUBLIC_ANNOUNCE_CHAT_ID = "@Hodamaewa"
 
-# Optional: restrict uploader user IDs (leave empty [] to allow any member in private group)
-ADMIN_USER_IDS = []  # Example: [123456789]
+# Restrict /adminallpost (and optionally uploads) to your Telegram user ID(s)
+# Example: ADMIN_USER_IDS = [123456789]
+ADMIN_USER_IDS = []
+
+# Delay (in seconds) between posts when sending all posts via /adminallpost
+BULK_POST_DELAY_SECONDS = 1.5
 
 bot = telebot.TeleBot(BOT_TOKEN, parse_mode="HTML")
+bulk_post_lock = threading.Lock()
+bulk_post_running = False
 
 
 # ==========================================
@@ -128,16 +134,6 @@ def save_new_video(video_key: str, video_data: dict):
     fb_request(f"videos/{urllib.parse.quote(video_key, safe='')}", "PUT", video_data)
 
 
-def increment_unlocked_count(video_key: str, current_unlocked: int):
-    next_val = int(current_unlocked or 0) + 1
-    fb_request(
-        f"videos/{urllib.parse.quote(video_key, safe='')}",
-        "PATCH",
-        {"unlocked": next_val},
-    )
-    return next_val
-
-
 # ==========================================
 # LINK & MESSAGE BUILDERS
 # ==========================================
@@ -157,25 +153,32 @@ def build_post_caption(title: str, watch_url: str, media_label: str = "NEW VIDEO
         .replace(">", "&gt;")
     )
     return (
-        f"✨ <b>{media_label}!</b> ✨\n"
+        f"🔥 <b>{media_label}</b> 🔥\n"
         "අලුත් Post එකක් Site එකට ආවා!\n"
-        "====================\n"
-        f"🎥 Title:\n<b>{safe_title}</b>\n"
-        "🔑 Access: Unlock කරලා බලන්න\n"
-        "⚡ Delivery: Instant Telegram Bot\n"
-        f"🔗 Post Link: {watch_url}\n"
-        "====================\n"
-        "👇 පහළ Buttons Click කරලා Video එක හෝ Site එක බලන්න!"
+        "━━━━━━━━━━━━━━━━━━━━\n"
+        f"🎬 <b>Title:</b> <code>{safe_title}</code>\n"
+        "🔐 <b>Unlock:</b> 6 Steps • පියවර 6ක්\n"
+        "⚡ <b>Bot:</b> Instant Delivery\n"
+        f"🔗 <b>Link:</b> {watch_url}\n"
+        "━━━━━━━━━━━━━━━━━━━━\n"
+        "👇 පහළ Button එක Click කරලා දැන්ම බලන්න!"
     )
 
 
 def build_post_keyboard(watch_url: str) -> types.InlineKeyboardMarkup:
     kb = types.InlineKeyboardMarkup(row_width=1)
     kb.add(
-        types.InlineKeyboardButton(text="🔓 Unlock & Watch", url=watch_url),
-        types.InlineKeyboardButton(text="🌐 PhotoHub Vault", url=f"{SITE_BASE_URL}#home"),
+        types.InlineKeyboardButton(text="🔴 🔓 Unlock & Watch Now", url=watch_url),
+        types.InlineKeyboardButton(text="🔵 🌐 Hodamaewa Vault", url=f"{SITE_BASE_URL}#home"),
     )
     return kb
+
+
+def is_admin_user(message) -> bool:
+    if not ADMIN_USER_IDS:
+        return False
+    user_id = getattr(getattr(message, "from_user", None), "id", None)
+    return user_id in ADMIN_USER_IDS
 
 
 def is_allowed_source(message) -> bool:
@@ -192,35 +195,132 @@ def announce_to_public(
     watch_url: str,
     media_label: str = "NEW VIDEO POST",
     photo_source: str | None = None,
-):
+) -> bool:
     if not PUBLIC_ANNOUNCE_CHAT_ID:
-        return
+        return False
+
+    if not photo_source:
+        print(f"[SKIP PUBLIC] No photo available for '{title}'")
+        return False
+
     caption_text = build_post_caption(title, watch_url, media_label)
     keyboard_markup = build_post_keyboard(watch_url)
 
-    if photo_source:
-        try:
-            bot.send_photo(
-                chat_id=PUBLIC_ANNOUNCE_CHAT_ID,
-                photo=photo_source,
-                caption=caption_text,
-                reply_markup=keyboard_markup,
+    try:
+        bot.send_photo(
+            chat_id=PUBLIC_ANNOUNCE_CHAT_ID,
+            photo=photo_source,
+            caption=caption_text,
+            reply_markup=keyboard_markup,
+        )
+        return True
+    except Exception as e:
+        print(f"[WARN] send_photo to {PUBLIC_ANNOUNCE_CHAT_ID} failed: {e}")
+        return False
+
+
+def run_admin_all_posts(notify_chat_id: int, reply_to_msg_id: int):
+    global bulk_post_running
+    try:
+        videos = get_all_videos()
+        entries = []
+        for vid_key, vid_obj in videos.items():
+            if isinstance(vid_obj, dict):
+                entries.append((int(vid_obj.get("created_at") or 0), str(vid_key), vid_obj))
+
+        entries.sort(key=lambda x: x[0])
+
+        if not entries:
+            bot.send_message(
+                notify_chat_id,
+                "ℹ️ Firebase database එකේ යවන්න posts කිසිවක් හමු වුණේ නැහැ.",
+                reply_to_message_id=reply_to_msg_id,
             )
             return
-        except Exception as e:
-            print(f"[WARN] send_photo failed ({e}), falling back to text message...")
 
-    bot.send_message(
-        chat_id=PUBLIC_ANNOUNCE_CHAT_ID,
-        text=caption_text,
-        reply_markup=keyboard_markup,
-        disable_web_page_preview=False,
-    )
+        bot.send_message(
+            notify_chat_id,
+            f"🚀 Posts <b>{len(entries)}</b>ක් <b>{PUBLIC_ANNOUNCE_CHAT_ID}</b> වෙත යැවීම ආරම්භ කළා...",
+            reply_to_message_id=reply_to_msg_id,
+        )
+
+        sent_count = 0
+        skipped_no_photo = 0
+        failed_count = 0
+
+        for _, vid_key, vid_obj in entries:
+            title = vid_obj.get("title") or "Untitled Video"
+            media_type = vid_obj.get("media_type") or "video"
+            media_label = "NEW PHOTO POST" if media_type == "photo" else "NEW VIDEO POST"
+            watch_url = build_watch_url(vid_key)
+
+            thumb_url = (vid_obj.get("thumb_url") or "").strip()
+            file_id = (vid_obj.get("file_id") or "").strip()
+            photo_source = thumb_url if thumb_url.startswith(("http://", "https://")) else (
+                file_id if media_type == "photo" and file_id else None
+            )
+
+            if not photo_source:
+                skipped_no_photo += 1
+                print(f"[ADMINALLPOST SKIP] No photo for key={vid_key} ({title})")
+                continue
+
+            ok = announce_to_public(title, watch_url, media_label, photo_source=photo_source)
+            if ok:
+                sent_count += 1
+            else:
+                failed_count += 1
+
+            time.sleep(BULK_POST_DELAY_SECONDS)
+
+        bot.send_message(
+            notify_chat_id,
+            f"✅ <b>/adminallpost සම්පූර්ණයි!</b>\n"
+            f"📤 යැවූ posts: <b>{sent_count}</b>\n"
+            f"🖼️ Photo නොමැති නිසා skip වූ ඒවා: <b>{skipped_no_photo}</b>\n"
+            f"⚠️ Failed: <b>{failed_count}</b>",
+            reply_to_message_id=reply_to_msg_id,
+        )
+    except Exception as e:
+        print("run_admin_all_posts error:", e)
+        try:
+            bot.send_message(
+                notify_chat_id,
+                f"⚠️ Posts යැවීමේදී දෝෂයක් ඇති විය: <code>{e}</code>",
+                reply_to_message_id=reply_to_msg_id,
+            )
+        except Exception:
+            pass
+    finally:
+        with bulk_post_lock:
+            bulk_post_running = False
 
 
 # ==========================================
 # BOT COMMANDS & MEDIA INGESTION
 # ==========================================
+@bot.message_handler(commands=["adminallpost"])
+def handle_admin_all_post(message):
+    global bulk_post_running
+
+    if not is_admin_user(message):
+        bot.reply_to(message, "⛔ මෙම command එක භාවිතා කළ හැක්කේ Admin වරුන්ට පමණි.")
+        return
+
+    with bulk_post_lock:
+        if bulk_post_running:
+            bot.reply_to(message, "⏳ දැනටමත් posts යැවීමක් ක්‍රියාත්මක වෙමින් පවතී. අවසන් වන තෙක් රැඳී සිටින්න.")
+            return
+        bulk_post_running = True
+
+    worker = threading.Thread(
+        target=run_admin_all_posts,
+        args=(message.chat.id, message.message_id),
+        daemon=True,
+    )
+    worker.start()
+
+
 @bot.message_handler(commands=["start"])
 def handle_start(message):
     parts = (message.text or "").split(maxsplit=1)
@@ -228,12 +328,12 @@ def handle_start(message):
 
     if not payload:
         kb = types.InlineKeyboardMarkup()
-        kb.add(types.InlineKeyboardButton(text="🌐 Open PhotoHub Vault", url=f"{SITE_BASE_URL}#home"))
+        kb.add(types.InlineKeyboardButton(text="🌐 Open Hodamaewa Vault", url=f"{SITE_BASE_URL}#home"))
         if GROUP_URL:
             kb.add(types.InlineKeyboardButton(text="📣 Join Hodamaewa", url=GROUP_URL))
         bot.reply_to(
             message,
-            "👋 <b>PhotoHub Vault Bot</b> වෙත සාදරයෙන් පිළිගන්නවා!\n\n"
+            "👋 <b>Hodamaewa Vault Bot</b> වෙත සාදරයෙන් පිළිගන්නවා!\n\n"
             "Site එකේ Videos unlock කරලා මෙතනින් ලබාගන්න පුළුවන්.",
             reply_markup=kb,
         )
@@ -266,10 +366,6 @@ def handle_start(message):
                 video=file_id,
                 caption=f"🎬 <b>{title}</b>\n\n⚡ Powered by <b>@{BOT_USERNAME}</b>",
             )
-        try:
-            increment_unlocked_count(vid_key, vid_obj.get("unlocked", 0))
-        except Exception as e:
-            print("Unlocked counter update warning:", e)
     except Exception as e:
         print("Send media error:", e)
         bot.reply_to(message, "⚠️ Media එක යැවීමේදී දෝෂයක් ඇති විය. පසුව නැවත උත්සාහ කරන්න.")
@@ -309,8 +405,7 @@ def handle_incoming_video(message):
         "created_at": int(message.date or 0),
     }
 
-    # Prefer ImgBB URL for public post photo; fallback to Telegram thumbnail file_id
-    public_photo = thumb_url or thumb_file_id or None
+    public_photo = thumb_url or None
 
     try:
         save_new_video(video_key, video_record)
@@ -358,7 +453,7 @@ def handle_incoming_photo(message):
         "created_at": int(message.date or 0),
     }
 
-    public_photo = best_photo.file_id or thumb_url or None
+    public_photo = thumb_url or best_photo.file_id or None
 
     try:
         save_new_video(media_key, media_record)
