@@ -33,19 +33,22 @@ SITE_BASE_URL = os.getenv(
 ).strip().rstrip("/") + "/"
 
 BOT_USERNAME = os.getenv("BOT_USERNAME", "NOTIFYPhotohub_BOT").strip().lstrip("@")
-GROUP_URL = os.getenv("GROUP_URL", "https://t.me/Hodamaewa").strip()
+GROUP_URL = os.getenv("GROUP_URL", "https://t.me/HodamaEwaa").strip()
 
 # 1. Private group where you upload/send videos & photos
 PRIVATE_SOURCE_CHAT_ID = -5325520328
 
 # 2. Public group or channel where post announcements are sent (with photo + caption + buttons)
-PUBLIC_ANNOUNCE_CHAT_ID = "@Hodamaewa"
+PUBLIC_ANNOUNCE_CHAT_ID = -1005630751169
 
 # Restrict /adminallpost (and uploads) to your Telegram user ID(s)
 ADMIN_USER_IDS = [8587134530]
 
 # Delay (in seconds) between posts when sending all posts via /adminallpost
 BULK_POST_DELAY_SECONDS = 1.5
+
+# Auto-delete delivered media after 60 minutes (3600 seconds)
+AUTO_DELETE_SECONDS = 60 * 60
 
 bot = telebot.TeleBot(BOT_TOKEN, parse_mode="HTML")
 bulk_post_lock = threading.Lock()
@@ -131,6 +134,22 @@ def find_video_by_key(lookup_key: str) -> tuple[str | None, dict | None]:
 
 def save_new_video(video_key: str, video_data: dict):
     fb_request(f"videos/{urllib.parse.quote(video_key, safe='')}", "PUT", video_data)
+
+
+def schedule_message_delete(chat_id: int, message_id: int, delay_seconds: int = AUTO_DELETE_SECONDS):
+    def _delete_job():
+        try:
+            bot.delete_message(chat_id=chat_id, message_id=message_id)
+            bot.send_message(
+                chat_id=chat_id,
+                text="⏳ මෙම Media එක විනාඩි 60කට පසු ස්වයංක්‍රීයව ඉවත් කරන ලදී. නැවත අවශ්‍ය නම් Site එකෙන් Unlock කරන්න.",
+            )
+        except Exception as e:
+            print(f"[AUTO-DELETE WARN] chat_id={chat_id} msg_id={message_id}: {e}")
+
+    timer = threading.Timer(delay_seconds, _delete_job)
+    timer.daemon = True
+    timer.start()
 
 
 # ==========================================
@@ -354,17 +373,32 @@ def handle_start(message):
 
     try:
         if vid_obj.get("media_type") == "photo":
-            bot.send_photo(
+            sent_msg = bot.send_photo(
                 chat_id=message.chat.id,
                 photo=file_id,
-                caption=f"🖼️ <b>{title}</b>\n\n⚡ Powered by <b>@{BOT_USERNAME}</b>",
+                caption=(
+                    f"🖼️ <b>{title}</b>\n\n"
+                    "🚫 Forward / Save කිරීම අවහිර කර ඇත.\n"
+                    "⏳ මෙම Media එක <b>විනාඩි 60කින්</b> ස්වයංක්‍රීයව ඉවත් වේ.\n\n"
+                    f"⚡ Powered by <b>@{BOT_USERNAME}</b>"
+                ),
+                protect_content=True,
             )
         else:
-            bot.send_video(
+            sent_msg = bot.send_video(
                 chat_id=message.chat.id,
                 video=file_id,
-                caption=f"🎬 <b>{title}</b>\n\n⚡ Powered by <b>@{BOT_USERNAME}</b>",
+                caption=(
+                    f"🎬 <b>{title}</b>\n\n"
+                    "🚫 Forward / Save කිරීම අවහිර කර ඇත.\n"
+                    "⏳ මෙම Video එක <b>විනාඩි 60කින්</b> ස්වයංක්‍රීයව ඉවත් වේ.\n\n"
+                    f"⚡ Powered by <b>@{BOT_USERNAME}</b>"
+                ),
+                protect_content=True,
             )
+
+        if sent_msg and getattr(sent_msg, "message_id", None):
+            schedule_message_delete(message.chat.id, sent_msg.message_id, AUTO_DELETE_SECONDS)
     except Exception as e:
         print("Send media error:", e)
         bot.reply_to(message, "⚠️ Media එක යැවීමේදී දෝෂයක් ඇති විය. පසුව නැවත උත්සාහ කරන්න.")
