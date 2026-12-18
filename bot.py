@@ -41,7 +41,7 @@ PRIVATE_SOURCE_CHAT_ID = -5325520328
 # 2. Public group or channel where post announcements are sent (with photo + caption + buttons)
 PUBLIC_ANNOUNCE_CHAT_ID = -1005630751169
 
-# Restrict /adminallpost & /broadcast_channel (and uploads) to your Telegram user ID(s)
+# Restrict admin commands & uploads to your Telegram user ID(s)
 ADMIN_USER_IDS = [8587134530]
 
 # Delay (in seconds) between posts when sending all posts via /adminallpost
@@ -53,11 +53,84 @@ BROADCAST_DELAY_SECONDS = 0.08
 # Auto-delete delivered media after 60 minutes (3600 seconds)
 AUTO_DELETE_SECONDS = 60 * 60
 
+# Local JSON storage (avoids Firebase users 401 errors)
+USERS_FILE = "users.json"
+TUTORIAL_FILE = "tutorial.json"
+
 bot = telebot.TeleBot(BOT_TOKEN, parse_mode="HTML")
 bulk_post_lock = threading.Lock()
 bulk_post_running = False
-broadcast_lock = threading.Lock()
-broadcast_running = False
+broadcast_channel_lock = threading.Lock()
+broadcast_channel_running = False
+broadcast_tutorial_lock = threading.Lock()
+broadcast_tutorial_running = False
+users_file_lock = threading.Lock()
+tutorial_file_lock = threading.Lock()
+
+
+# ==========================================
+# LOCAL USER & TUTORIAL STORAGE HELPERS
+# ==========================================
+def _load_json_dict(filepath: str, lock: threading.Lock, label: str) -> dict:
+    with lock:
+        if not os.path.exists(filepath):
+            return {}
+        try:
+            with open(filepath, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            return data if isinstance(data, dict) else {}
+        except Exception as e:
+            print(f"[{label} LOAD WARN] {e}")
+            return {}
+
+
+def _save_json_dict(filepath: str, lock: threading.Lock, data: dict, label: str):
+    with lock:
+        try:
+            parent = os.path.dirname(filepath)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            with open(filepath, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False, indent=2)
+        except Exception as e:
+            print(f"[{label} SAVE WARN] {e}")
+
+
+def track_bot_user(message):
+    user = getattr(message, "from_user", None)
+    chat = getattr(message, "chat", None)
+    if not chat or getattr(chat, "type", "") != "private":
+        return
+
+    user_id = str(chat.id)
+    users = _load_json_dict(USERS_FILE, users_file_lock, "USERS")
+    users[user_id] = {
+        "user_id": chat.id,
+        "username": getattr(user, "username", "") or "",
+        "first_name": getattr(user, "first_name", "") or "",
+        "last_seen": int(time.time()),
+    }
+    _save_json_dict(USERS_FILE, users_file_lock, users, "USERS")
+
+
+def get_all_tracked_users() -> list[int]:
+    users = _load_json_dict(USERS_FILE, users_file_lock, "USERS")
+    user_ids = []
+    for key, val in users.items():
+        raw = val.get("user_id") if isinstance(val, dict) and val.get("user_id") is not None else key
+        try:
+            user_ids.append(int(raw))
+        except (TypeError, ValueError):
+            continue
+    return list(dict.fromkeys(user_ids))
+
+
+def load_tutorial_config() -> dict:
+    return _load_json_dict(TUTORIAL_FILE, tutorial_file_lock, "TUTORIAL")
+
+
+def save_tutorial_config(data: dict):
+    _save_json_dict(TUTORIAL_FILE, tutorial_file_lock, data, "TUTORIAL")
 
 
 # ==========================================
@@ -74,44 +147,6 @@ def fb_request(path: str, method: str = "GET", payload: dict | None = None):
     with urllib.request.urlopen(req, timeout=20) as resp:
         raw = resp.read().decode("utf-8")
         return json.loads(raw) if raw else None
-
-
-def track_bot_user(message):
-    user = getattr(message, "from_user", None)
-    chat = getattr(message, "chat", None)
-    if not chat or getattr(chat, "type", "") != "private":
-        return
-
-    user_id = str(chat.id)
-    payload = {
-        "user_id": chat.id,
-        "username": getattr(user, "username", "") or "",
-        "first_name": getattr(user, "first_name", "") or "",
-        "last_seen": int(time.time()),
-    }
-    try:
-        fb_request(f"users/{urllib.parse.quote(user_id, safe='')}", "PATCH", payload)
-    except Exception as e:
-        print(f"[USER TRACK WARN] {user_id}: {e}")
-
-
-def get_all_tracked_users() -> list[int]:
-    data = fb_request("users", "GET")
-    if not isinstance(data, dict):
-        return []
-
-    user_ids = []
-    for key, val in data.items():
-        uid = None
-        if isinstance(val, dict) and val.get("user_id") is not None:
-            uid = val.get("user_id")
-        else:
-            uid = key
-        try:
-            user_ids.append(int(uid))
-        except (TypeError, ValueError):
-            continue
-    return list(dict.fromkeys(user_ids))
 
 
 def upload_telegram_file_to_imgbb(file_id: str) -> str:
@@ -235,6 +270,24 @@ def build_post_keyboard(watch_url: str) -> types.InlineKeyboardMarkup:
     return kb
 
 
+def build_tutorial_keyboard() -> types.InlineKeyboardMarkup:
+    kb = types.InlineKeyboardMarkup(row_width=1)
+    kb.add(types.InlineKeyboardButton(text="🌐 Open Hodamaewa Vault", url=f"{SITE_BASE_URL}#home"))
+    if GROUP_URL:
+        kb.add(types.InlineKeyboardButton(text="📣 Join HodamaEwaa", url=GROUP_URL))
+    return kb
+
+
+def default_tutorial_text() -> str:
+    return (
+        "📖 <b>Video බලන විදිහ (Quick Tutorial)</b>\n\n"
+        "1️⃣ Vault එකෙන් ඔයාට ඕනේ Video එක click කරන්න.\n"
+        "2️⃣ Unlock steps ටික සම්පූර්ණ කරන්න.\n"
+        "3️⃣ Bot එක open වුණාම <b>Start</b> ඔබන්න.\n"
+        "4️⃣ එන Video එක විනාඩි 60ක් ඇතුළත බලන්න (Forward/Save block කරලා තියෙන්නේ)."
+    )
+
+
 def is_admin_user(message) -> bool:
     if not ADMIN_USER_IDS:
         return False
@@ -280,15 +333,18 @@ def announce_to_public(
         return False
 
 
+# ==========================================
+# BACKGROUND WORKERS
+# ==========================================
 def run_broadcast_channel_link(notify_chat_id: int, reply_to_msg_id: int):
-    global broadcast_running
+    global broadcast_channel_running
     try:
         user_ids = get_all_tracked_users()
         if not user_ids:
             bot.send_message(
                 notify_chat_id,
-                "ℹ️ Firebase `users` node එකේ තවම users කිසිවෙක් save වෙලා නැහැ. "
-                "දැන් ඉඳන් bot එකට message/start කරන අය auto save වෙයි.",
+                "ℹ️ `users.json` එකේ තවම users save වෙලා නැහැ. "
+                "දැන් ඉඳන් bot එකට `/start` කරන අය auto save වෙයි.",
                 reply_to_message_id=reply_to_msg_id,
             )
             return
@@ -317,12 +373,12 @@ def run_broadcast_channel_link(notify_chat_id: int, reply_to_msg_id: int):
                 sent += 1
             except Exception as e:
                 failed += 1
-                print(f"[BROADCAST FAIL] uid={uid}: {e}")
+                print(f"[CHANNEL BROADCAST FAIL] uid={uid}: {e}")
             time.sleep(BROADCAST_DELAY_SECONDS)
 
         bot.send_message(
             notify_chat_id,
-            f"✅ <b>Broadcast සම්පූර්ණයි!</b>\n"
+            f"✅ <b>Channel Broadcast සම්පූර්ණයි!</b>\n"
             f"📤 Sent: <b>{sent}</b>\n"
             f"⚠️ Failed / Blocked: <b>{failed}</b>",
             reply_to_message_id=reply_to_msg_id,
@@ -338,8 +394,71 @@ def run_broadcast_channel_link(notify_chat_id: int, reply_to_msg_id: int):
         except Exception:
             pass
     finally:
-        with broadcast_lock:
-            broadcast_running = False
+        with broadcast_channel_lock:
+            broadcast_channel_running = False
+
+
+def run_broadcast_tutorial(notify_chat_id: int, reply_to_msg_id: int):
+    global broadcast_tutorial_running
+    try:
+        user_ids = get_all_tracked_users()
+        if not user_ids:
+            bot.send_message(
+                notify_chat_id,
+                "ℹ️ `users.json` එකේ තවම users save වෙලා නැහැ. "
+                "දැන් ඉඳන් bot එකට `/start` කරන අය auto save වෙයි.",
+                reply_to_message_id=reply_to_msg_id,
+            )
+            return
+
+        cfg = load_tutorial_config()
+        media_type = cfg.get("media_type") or "text"
+        file_id = (cfg.get("file_id") or "").strip()
+        text = (cfg.get("caption") or "").strip() or default_tutorial_text()
+        kb = build_tutorial_keyboard()
+
+        bot.send_message(
+            notify_chat_id,
+            f"📖 Users <b>{len(user_ids)}</b> දෙනෙකුට Tutorial එක යැවීම ආරම්භ කළා...",
+            reply_to_message_id=reply_to_msg_id,
+        )
+
+        sent = 0
+        failed = 0
+        for uid in user_ids:
+            try:
+                if media_type == "photo" and file_id:
+                    bot.send_photo(uid, file_id, caption=text, reply_markup=kb)
+                elif media_type == "video" and file_id:
+                    bot.send_video(uid, file_id, caption=text, reply_markup=kb)
+                else:
+                    bot.send_message(uid, text, reply_markup=kb, disable_web_page_preview=True)
+                sent += 1
+            except Exception as e:
+                failed += 1
+                print(f"[TUTORIAL BROADCAST FAIL] uid={uid}: {e}")
+            time.sleep(BROADCAST_DELAY_SECONDS)
+
+        bot.send_message(
+            notify_chat_id,
+            f"✅ <b>Tutorial Broadcast සම්පූර්ණයි!</b>\n"
+            f"📤 Sent: <b>{sent}</b>\n"
+            f"⚠️ Failed / Blocked: <b>{failed}</b>",
+            reply_to_message_id=reply_to_msg_id,
+        )
+    except Exception as e:
+        print("run_broadcast_tutorial error:", e)
+        try:
+            bot.send_message(
+                notify_chat_id,
+                f"⚠️ Tutorial broadcast දෝෂයක්: <code>{e}</code>",
+                reply_to_message_id=reply_to_msg_id,
+            )
+        except Exception:
+            pass
+    finally:
+        with broadcast_tutorial_lock:
+            broadcast_tutorial_running = False
 
 
 def run_admin_all_posts(notify_chat_id: int, reply_to_msg_id: int):
@@ -424,20 +543,75 @@ def run_admin_all_posts(notify_chat_id: int, reply_to_msg_id: int):
 # ==========================================
 @bot.message_handler(commands=["broadcast_channel"])
 def handle_broadcast_channel(message):
-    global broadcast_running
+    global broadcast_channel_running
 
     if not is_admin_user(message):
         bot.reply_to(message, "⛔ මෙම command එක භාවිතා කළ හැක්කේ Admin වරුන්ට පමණි.")
         return
 
-    with broadcast_lock:
-        if broadcast_running:
-            bot.reply_to(message, "⏳ දැනටමත් broadcast එකක් ක්‍රියාත්මක වෙමින් පවතී.")
+    with broadcast_channel_lock:
+        if broadcast_channel_running:
+            bot.reply_to(message, "⏳ දැනටමත් channel broadcast එකක් ක්‍රියාත්මක වෙමින් පවතී.")
             return
-        broadcast_running = True
+        broadcast_channel_running = True
 
     threading.Thread(
         target=run_broadcast_channel_link,
+        args=(message.chat.id, message.message_id),
+        daemon=True,
+    ).start()
+
+
+@bot.message_handler(commands=["set_tutorial"])
+def handle_set_tutorial(message):
+    if not is_admin_user(message):
+        bot.reply_to(message, "⛔ Admin වරුන්ට පමණි.")
+        return
+
+    reply = message.reply_to_message
+    if not reply:
+        bot.reply_to(
+            message,
+            "ℹ️ Tutorial එක විදිහට save කරන්න ඕනේ photo / video / text message එකට <b>reply</b> කරලා `/set_tutorial` යවන්න.",
+        )
+        return
+
+    cfg = {
+        "media_type": "text",
+        "file_id": "",
+        "caption": (reply.caption or reply.text or "").strip(),
+    }
+
+    if reply.content_type == "photo" and reply.photo:
+        cfg["media_type"] = "photo"
+        cfg["file_id"] = reply.photo[-1].file_id
+    elif reply.content_type == "video" and reply.video:
+        cfg["media_type"] = "video"
+        cfg["file_id"] = reply.video.file_id
+    elif not cfg["caption"]:
+        bot.reply_to(message, "⚠️ මේ message එකේ text/photo/video එකක් හමු වුණේ නැහැ.")
+        return
+
+    save_tutorial_config(cfg)
+    bot.reply_to(message, f"✅ Tutorial එක save වුණා (Type: <b>{cfg['media_type']}</b>). දැන් `/broadcast_tutorial` යවන්න.")
+
+
+@bot.message_handler(commands=["broadcast_tutorial"])
+def handle_broadcast_tutorial(message):
+    global broadcast_tutorial_running
+
+    if not is_admin_user(message):
+        bot.reply_to(message, "⛔ Admin වරුන්ට පමණි.")
+        return
+
+    with broadcast_tutorial_lock:
+        if broadcast_tutorial_running:
+            bot.reply_to(message, "⏳ Tutorial broadcast එකක් දැනටමත් ක්‍රියාත්මක වෙමින් පවතී.")
+            return
+        broadcast_tutorial_running = True
+
+    threading.Thread(
+        target=run_broadcast_tutorial,
         args=(message.chat.id, message.message_id),
         daemon=True,
     ).start()
