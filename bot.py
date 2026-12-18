@@ -41,11 +41,14 @@ PRIVATE_SOURCE_CHAT_ID = -5325520328
 # 2. Public group or channel where post announcements are sent (with photo + caption + buttons)
 PUBLIC_ANNOUNCE_CHAT_ID = -1005630751169
 
-# Restrict /adminallpost (and uploads) to your Telegram user ID(s)
+# Restrict /adminallpost & /broadcast_channel (and uploads) to your Telegram user ID(s)
 ADMIN_USER_IDS = [8587134530]
 
 # Delay (in seconds) between posts when sending all posts via /adminallpost
 BULK_POST_DELAY_SECONDS = 1.5
+
+# Delay (in seconds) between broadcast messages to avoid Telegram flood limits
+BROADCAST_DELAY_SECONDS = 0.08
 
 # Auto-delete delivered media after 60 minutes (3600 seconds)
 AUTO_DELETE_SECONDS = 60 * 60
@@ -53,6 +56,8 @@ AUTO_DELETE_SECONDS = 60 * 60
 bot = telebot.TeleBot(BOT_TOKEN, parse_mode="HTML")
 bulk_post_lock = threading.Lock()
 bulk_post_running = False
+broadcast_lock = threading.Lock()
+broadcast_running = False
 
 
 # ==========================================
@@ -69,6 +74,44 @@ def fb_request(path: str, method: str = "GET", payload: dict | None = None):
     with urllib.request.urlopen(req, timeout=20) as resp:
         raw = resp.read().decode("utf-8")
         return json.loads(raw) if raw else None
+
+
+def track_bot_user(message):
+    user = getattr(message, "from_user", None)
+    chat = getattr(message, "chat", None)
+    if not chat or getattr(chat, "type", "") != "private":
+        return
+
+    user_id = str(chat.id)
+    payload = {
+        "user_id": chat.id,
+        "username": getattr(user, "username", "") or "",
+        "first_name": getattr(user, "first_name", "") or "",
+        "last_seen": int(time.time()),
+    }
+    try:
+        fb_request(f"users/{urllib.parse.quote(user_id, safe='')}", "PATCH", payload)
+    except Exception as e:
+        print(f"[USER TRACK WARN] {user_id}: {e}")
+
+
+def get_all_tracked_users() -> list[int]:
+    data = fb_request("users", "GET")
+    if not isinstance(data, dict):
+        return []
+
+    user_ids = []
+    for key, val in data.items():
+        uid = None
+        if isinstance(val, dict) and val.get("user_id") is not None:
+            uid = val.get("user_id")
+        else:
+            uid = key
+        try:
+            user_ids.append(int(uid))
+        except (TypeError, ValueError):
+            continue
+    return list(dict.fromkeys(user_ids))
 
 
 def upload_telegram_file_to_imgbb(file_id: str) -> str:
@@ -237,6 +280,68 @@ def announce_to_public(
         return False
 
 
+def run_broadcast_channel_link(notify_chat_id: int, reply_to_msg_id: int):
+    global broadcast_running
+    try:
+        user_ids = get_all_tracked_users()
+        if not user_ids:
+            bot.send_message(
+                notify_chat_id,
+                "ℹ️ Firebase `users` node එකේ තවම users කිසිවෙක් save වෙලා නැහැ. "
+                "දැන් ඉඳන් bot එකට message/start කරන අය auto save වෙයි.",
+                reply_to_message_id=reply_to_msg_id,
+            )
+            return
+
+        bot.send_message(
+            notify_chat_id,
+            f"📣 Users <b>{len(user_ids)}</b> දෙනෙකුට Channel join link එක යැවීම ආරම්භ කළා...",
+            reply_to_message_id=reply_to_msg_id,
+        )
+
+        kb = types.InlineKeyboardMarkup(row_width=1)
+        kb.add(types.InlineKeyboardButton(text="📣 Join HodamaEwaa Channel", url=GROUP_URL))
+        kb.add(types.InlineKeyboardButton(text="🌐 Open Vault", url=f"{SITE_BASE_URL}#home"))
+
+        text = (
+            "👋 <b>HodamaEwaa Channel</b> එකට Join වෙන්න!\n\n"
+            "අලුත් videos, updates සහ instant links සඳහා පහළ button එක click කරන්න:\n"
+            f"🔗 {GROUP_URL}"
+        )
+
+        sent = 0
+        failed = 0
+        for uid in user_ids:
+            try:
+                bot.send_message(uid, text, reply_markup=kb, disable_web_page_preview=False)
+                sent += 1
+            except Exception as e:
+                failed += 1
+                print(f"[BROADCAST FAIL] uid={uid}: {e}")
+            time.sleep(BROADCAST_DELAY_SECONDS)
+
+        bot.send_message(
+            notify_chat_id,
+            f"✅ <b>Broadcast සම්පූර්ණයි!</b>\n"
+            f"📤 Sent: <b>{sent}</b>\n"
+            f"⚠️ Failed / Blocked: <b>{failed}</b>",
+            reply_to_message_id=reply_to_msg_id,
+        )
+    except Exception as e:
+        print("run_broadcast_channel_link error:", e)
+        try:
+            bot.send_message(
+                notify_chat_id,
+                f"⚠️ Broadcast දෝෂයක්: <code>{e}</code>",
+                reply_to_message_id=reply_to_msg_id,
+            )
+        except Exception:
+            pass
+    finally:
+        with broadcast_lock:
+            broadcast_running = False
+
+
 def run_admin_all_posts(notify_chat_id: int, reply_to_msg_id: int):
     global bulk_post_running
     try:
@@ -317,6 +422,27 @@ def run_admin_all_posts(notify_chat_id: int, reply_to_msg_id: int):
 # ==========================================
 # BOT COMMANDS & MEDIA INGESTION
 # ==========================================
+@bot.message_handler(commands=["broadcast_channel"])
+def handle_broadcast_channel(message):
+    global broadcast_running
+
+    if not is_admin_user(message):
+        bot.reply_to(message, "⛔ මෙම command එක භාවිතා කළ හැක්කේ Admin වරුන්ට පමණි.")
+        return
+
+    with broadcast_lock:
+        if broadcast_running:
+            bot.reply_to(message, "⏳ දැනටමත් broadcast එකක් ක්‍රියාත්මක වෙමින් පවතී.")
+            return
+        broadcast_running = True
+
+    threading.Thread(
+        target=run_broadcast_channel_link,
+        args=(message.chat.id, message.message_id),
+        daemon=True,
+    ).start()
+
+
 @bot.message_handler(commands=["adminallpost"])
 def handle_admin_all_post(message):
     global bulk_post_running
@@ -341,6 +467,7 @@ def handle_admin_all_post(message):
 
 @bot.message_handler(commands=["start"])
 def handle_start(message):
+    track_bot_user(message)
     parts = (message.text or "").split(maxsplit=1)
     payload = parts[1].strip() if len(parts) > 1 else ""
 
