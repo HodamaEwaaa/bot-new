@@ -23,10 +23,10 @@ FIREBASE_DB_URL = os.getenv(
 
 IMGBB_API_KEY = os.getenv(
     "IMGBB_API_KEY",
-    "5b5f18bf52c2a1992fb13aab28e47153",
+    "501fd54a208b2eebc9e4469d80e4c2a9",
 ).strip()
 
-# Fallback cover photo (Telegram file_id or https://... URL) used when ImgBB fails on videos
+# Fallback cover photo (Telegram photo file_id or direct https:// image URL)
 DEFAULT_COVER_PHOTO = os.getenv("DEFAULT_COVER_PHOTO", "").strip()
 
 # Site base URL (#watch=<key> will be appended)
@@ -291,6 +291,38 @@ def default_tutorial_text() -> str:
     )
 
 
+def build_user_menu_keyboard() -> types.InlineKeyboardMarkup:
+    kb = types.InlineKeyboardMarkup(row_width=1)
+    kb.add(
+        types.InlineKeyboardButton(text="🌐 Open Hodamaewa Vault", url=f"{SITE_BASE_URL}#home"),
+        types.InlineKeyboardButton(text="📣 Join HodamaEwaa", url=GROUP_URL),
+        types.InlineKeyboardButton(text="📖 Quick Tutorial", callback_data="menu_tutorial"),
+        types.InlineKeyboardButton(text="🆕 Latest Posts", callback_data="menu_latest"),
+    )
+    return kb
+
+
+def build_admin_menu_keyboard() -> types.InlineKeyboardMarkup:
+    kb = types.InlineKeyboardMarkup(row_width=2)
+    kb.add(
+        types.InlineKeyboardButton(text="📣 Bcast Channel", callback_data="menu_bcast_channel"),
+        types.InlineKeyboardButton(text="📖 Bcast Tutorial", callback_data="menu_bcast_tutorial"),
+    )
+    kb.add(
+        types.InlineKeyboardButton(text="🚀 Admin All Posts", callback_data="menu_all_posts"),
+        types.InlineKeyboardButton(text="🆕 Latest Posts", callback_data="menu_latest"),
+    )
+    kb.add(
+        types.InlineKeyboardButton(text="👥 Users Count", callback_data="menu_users_count"),
+        types.InlineKeyboardButton(text="🩺 Bot Status", callback_data="menu_status"),
+    )
+    kb.add(
+        types.InlineKeyboardButton(text="🌐 Open Vault", url=f"{SITE_BASE_URL}#home"),
+        types.InlineKeyboardButton(text="📣 HodamaEwaa", url=GROUP_URL),
+    )
+    return kb
+
+
 def is_admin_user(message) -> bool:
     if not ADMIN_USER_IDS:
         return False
@@ -316,42 +348,45 @@ def announce_to_public(
     if not PUBLIC_ANNOUNCE_CHAT_ID:
         return False
 
-    source = (photo_source or DEFAULT_COVER_PHOTO or "").strip()
-    if not source:
-        print(f"[SKIP PUBLIC] No photo/thumbnail/fallback available for '{title}'")
-        return False
-
     caption_text = build_post_caption(title, watch_url, media_label)
     keyboard_markup = build_post_keyboard(watch_url)
 
+    candidates = []
+    for src in (photo_source, DEFAULT_COVER_PHOTO):
+        s = (src or "").strip()
+        if s and s not in candidates:
+            candidates.append(s)
+
+    for src in candidates:
+        try:
+            bot.send_photo(
+                chat_id=PUBLIC_ANNOUNCE_CHAT_ID,
+                photo=src,
+                caption=caption_text,
+                reply_markup=keyboard_markup,
+            )
+            return True
+        except Exception as e:
+            print(f"[WARN] send_photo to {PUBLIC_ANNOUNCE_CHAT_ID} failed ({src[:40]}): {e}")
+
+    # Last-resort fallback so announcements still deliver when image URLs fail
     try:
-        bot.send_photo(
+        bot.send_message(
             chat_id=PUBLIC_ANNOUNCE_CHAT_ID,
-            photo=source,
-            caption=caption_text,
+            text=caption_text,
             reply_markup=keyboard_markup,
+            disable_web_page_preview=False,
         )
         return True
     except Exception as e:
-        print(f"[WARN] send_photo to {PUBLIC_ANNOUNCE_CHAT_ID} failed: {e}")
-        if DEFAULT_COVER_PHOTO and source != DEFAULT_COVER_PHOTO:
-            try:
-                bot.send_photo(
-                    chat_id=PUBLIC_ANNOUNCE_CHAT_ID,
-                    photo=DEFAULT_COVER_PHOTO,
-                    caption=caption_text,
-                    reply_markup=keyboard_markup,
-                )
-                return True
-            except Exception as e2:
-                print(f"[WARN] DEFAULT_COVER_PHOTO fallback failed: {e2}")
+        print(f"[WARN] send_message fallback to {PUBLIC_ANNOUNCE_CHAT_ID} failed: {e}")
         return False
 
 
 # ==========================================
 # BACKGROUND WORKERS
 # ==========================================
-def run_broadcast_channel_link(notify_chat_id: int, reply_to_msg_id: int):
+def run_broadcast_channel_link(notify_chat_id: int, reply_to_msg_id: int | None = None):
     global broadcast_channel_running
     try:
         user_ids = get_all_tracked_users()
@@ -413,7 +448,7 @@ def run_broadcast_channel_link(notify_chat_id: int, reply_to_msg_id: int):
             broadcast_channel_running = False
 
 
-def run_broadcast_tutorial(notify_chat_id: int, reply_to_msg_id: int):
+def run_broadcast_tutorial(notify_chat_id: int, reply_to_msg_id: int | None = None):
     global broadcast_tutorial_running
     try:
         user_ids = get_all_tracked_users()
@@ -476,7 +511,7 @@ def run_broadcast_tutorial(notify_chat_id: int, reply_to_msg_id: int):
             broadcast_tutorial_running = False
 
 
-def run_admin_all_posts(notify_chat_id: int, reply_to_msg_id: int):
+def run_admin_all_posts(notify_chat_id: int, reply_to_msg_id: int | None = None):
     global bulk_post_running
     try:
         videos = get_all_videos()
@@ -502,7 +537,6 @@ def run_admin_all_posts(notify_chat_id: int, reply_to_msg_id: int):
         )
 
         sent_count = 0
-        skipped_no_photo = 0
         failed_count = 0
 
         for _, vid_key, vid_obj in entries:
@@ -519,11 +553,6 @@ def run_admin_all_posts(notify_chat_id: int, reply_to_msg_id: int):
                 else (file_id if media_type == "photo" and file_id else DEFAULT_COVER_PHOTO or None)
             )
 
-            if not photo_source:
-                skipped_no_photo += 1
-                print(f"[ADMINALLPOST SKIP] No photo for key={vid_key} ({title})")
-                continue
-
             ok = announce_to_public(title, watch_url, media_label, photo_source=photo_source)
             if ok:
                 sent_count += 1
@@ -536,7 +565,6 @@ def run_admin_all_posts(notify_chat_id: int, reply_to_msg_id: int):
             notify_chat_id,
             f"✅ <b>/adminallpost සම්පූර්ණයි!</b>\n"
             f"📤 යැවූ posts: <b>{sent_count}</b>\n"
-            f"🖼️ Photo නොමැති නිසා skip වූ ඒවා: <b>{skipped_no_photo}</b>\n"
             f"⚠️ Failed: <b>{failed_count}</b>",
             reply_to_message_id=reply_to_msg_id,
         )
@@ -555,28 +583,168 @@ def run_admin_all_posts(notify_chat_id: int, reply_to_msg_id: int):
             bulk_post_running = False
 
 
+def start_channel_broadcast_job(chat_id: int, reply_to_msg_id: int | None = None) -> str:
+    global broadcast_channel_running
+    with broadcast_channel_lock:
+        if broadcast_channel_running:
+            return "⏳ දැනටමත් channel broadcast එකක් ක්‍රියාත්මක වෙමින් පවතී."
+        broadcast_channel_running = True
+    threading.Thread(
+        target=run_broadcast_channel_link,
+        args=(chat_id, reply_to_msg_id),
+        daemon=True,
+    ).start()
+    return ""
+
+
+def start_tutorial_broadcast_job(chat_id: int, reply_to_msg_id: int | None = None) -> str:
+    global broadcast_tutorial_running
+    with broadcast_tutorial_lock:
+        if broadcast_tutorial_running:
+            return "⏳ Tutorial broadcast එකක් දැනටමත් ක්‍රියාත්මක වෙමින් පවතී."
+        broadcast_tutorial_running = True
+    threading.Thread(
+        target=run_broadcast_tutorial,
+        args=(chat_id, reply_to_msg_id),
+        daemon=True,
+    ).start()
+    return ""
+
+
+def start_admin_all_posts_job(chat_id: int, reply_to_msg_id: int | None = None) -> str:
+    global bulk_post_running
+    with bulk_post_lock:
+        if bulk_post_running:
+            return "⏳ දැනටමත් posts යැවීමක් ක්‍රියාත්මක වෙමින් පවතී."
+        bulk_post_running = True
+    threading.Thread(
+        target=run_admin_all_posts,
+        args=(chat_id, reply_to_msg_id),
+        daemon=True,
+    ).start()
+    return ""
+
+
+def format_latest_posts_text(limit: int = 5) -> str:
+    videos = get_all_videos()
+    entries = []
+    for vid_key, vid_obj in videos.items():
+        if isinstance(vid_obj, dict):
+            entries.append((int(vid_obj.get("created_at") or 0), str(vid_key), vid_obj))
+    entries.sort(key=lambda x: x[0], reverse=True)
+    top = entries[:limit]
+    if not top:
+        return "ℹ️ තවම posts කිසිවක් නැහැ."
+
+    lines = [f"🆕 <b>Latest {len(top)} Posts</b>\n"]
+    for idx, (_, vid_key, vid_obj) in enumerate(top, start=1):
+        title = str(vid_obj.get("title") or "Untitled").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+        watch_url = build_watch_url(vid_key)
+        lines.append(f"{idx}. <b>{title}</b>\n🔗 {watch_url}")
+    return "\n\n".join(lines)
+
+
 # ==========================================
-# BOT COMMANDS & MEDIA INGESTION
+# BOT COMMANDS, MENU & MEDIA INGESTION
 # ==========================================
+@bot.message_handler(commands=["menu"])
+def handle_menu(message):
+    track_bot_user(message)
+    if not is_admin_user(message):
+        bot.reply_to(
+            message,
+            "📋 <b>Hodamaewa Menu</b>\n\nපහළ buttons වලින් open කරන්න:",
+            reply_markup=build_user_menu_keyboard(),
+        )
+        return
+
+    bot.reply_to(
+        message,
+        "🎛️ <b>Admin Control Menu</b>\n\n"
+        "• Tutorial save කරන්න: message එකට reply කරලා <code>/set_tutorial</code>\n"
+        "• පහළ buttons වලින් actions run කරන්න:",
+        reply_markup=build_admin_menu_keyboard(),
+    )
+
+
+@bot.message_handler(commands=["latest"])
+def handle_latest(message):
+    track_bot_user(message)
+    try:
+        text = format_latest_posts_text(limit=5)
+        bot.reply_to(message, text, disable_web_page_preview=True)
+    except Exception as e:
+        bot.reply_to(message, f"⚠️ Latest posts ගන්න බැරි වුණා: <code>{e}</code>")
+
+
+@bot.callback_query_handler(func=lambda call: (call.data or "").startswith("menu_"))
+def handle_menu_callbacks(call):
+    data = call.data or ""
+    user_id = getattr(getattr(call, "from_user", None), "id", None)
+    chat_id = call.message.chat.id
+
+    if data == "menu_tutorial":
+        bot.answer_callback_query(call.id)
+        cfg = load_tutorial_config()
+        text = (cfg.get("caption") or "").strip() or default_tutorial_text()
+        bot.send_message(chat_id, text, reply_markup=build_tutorial_keyboard(), disable_web_page_preview=True)
+        return
+
+    if data == "menu_latest":
+        bot.answer_callback_query(call.id)
+        try:
+            bot.send_message(chat_id, format_latest_posts_text(limit=5), disable_web_page_preview=True)
+        except Exception as e:
+            bot.send_message(chat_id, f"⚠️ Latest posts error: <code>{e}</code>")
+        return
+
+    if user_id not in ADMIN_USER_IDS:
+        bot.answer_callback_query(call.id, "⛔ Admin වරුන්ට පමණි.", show_alert=True)
+        return
+
+    bot.answer_callback_query(call.id)
+
+    if data == "menu_users_count":
+        count = len(get_all_tracked_users())
+        bot.send_message(chat_id, f"👥 Tracked Users: <b>{count}</b>")
+    elif data == "menu_status":
+        fb_ok = "OK"
+        try:
+            get_all_videos()
+        except Exception:
+            fb_ok = "ERR"
+        cover_state = "SET" if DEFAULT_COVER_PHOTO else "EMPTY"
+        imgbb_state = "SET" if IMGBB_API_KEY else "EMPTY"
+        bot.send_message(
+            chat_id,
+            f"🩺 <b>Bot Status</b>\n"
+            f"• Firebase: <b>{fb_ok}</b>\n"
+            f"• ImgBB Key: <b>{imgbb_state}</b>\n"
+            f"• DEFAULT_COVER_PHOTO: <b>{cover_state}</b>\n"
+            f"• Public Chat: <code>{PUBLIC_ANNOUNCE_CHAT_ID}</code>",
+        )
+    elif data == "menu_bcast_channel":
+        busy = start_channel_broadcast_job(chat_id)
+        if busy:
+            bot.send_message(chat_id, busy)
+    elif data == "menu_bcast_tutorial":
+        busy = start_tutorial_broadcast_job(chat_id)
+        if busy:
+            bot.send_message(chat_id, busy)
+    elif data == "menu_all_posts":
+        busy = start_admin_all_posts_job(chat_id)
+        if busy:
+            bot.send_message(chat_id, busy)
+
+
 @bot.message_handler(commands=["broadcast_channel"])
 def handle_broadcast_channel(message):
-    global broadcast_channel_running
-
     if not is_admin_user(message):
         bot.reply_to(message, "⛔ මෙම command එක භාවිතා කළ හැක්කේ Admin වරුන්ට පමණි.")
         return
-
-    with broadcast_channel_lock:
-        if broadcast_channel_running:
-            bot.reply_to(message, "⏳ දැනටමත් channel broadcast එකක් ක්‍රියාත්මක වෙමින් පවතී.")
-            return
-        broadcast_channel_running = True
-
-    threading.Thread(
-        target=run_broadcast_channel_link,
-        args=(message.chat.id, message.message_id),
-        daemon=True,
-    ).start()
+    busy = start_channel_broadcast_job(message.chat.id, message.message_id)
+    if busy:
+        bot.reply_to(message, busy)
 
 
 @bot.message_handler(commands=["set_tutorial"])
@@ -615,45 +783,22 @@ def handle_set_tutorial(message):
 
 @bot.message_handler(commands=["broadcast_tutorial"])
 def handle_broadcast_tutorial(message):
-    global broadcast_tutorial_running
-
     if not is_admin_user(message):
         bot.reply_to(message, "⛔ Admin වරුන්ට පමණි.")
         return
-
-    with broadcast_tutorial_lock:
-        if broadcast_tutorial_running:
-            bot.reply_to(message, "⏳ Tutorial broadcast එකක් දැනටමත් ක්‍රියාත්මක වෙමින් පවතී.")
-            return
-        broadcast_tutorial_running = True
-
-    threading.Thread(
-        target=run_broadcast_tutorial,
-        args=(message.chat.id, message.message_id),
-        daemon=True,
-    ).start()
+    busy = start_tutorial_broadcast_job(message.chat.id, message.message_id)
+    if busy:
+        bot.reply_to(message, busy)
 
 
 @bot.message_handler(commands=["adminallpost"])
 def handle_admin_all_post(message):
-    global bulk_post_running
-
     if not is_admin_user(message):
         bot.reply_to(message, "⛔ මෙම command එක භාවිතා කළ හැක්කේ Admin වරුන්ට පමණි.")
         return
-
-    with bulk_post_lock:
-        if bulk_post_running:
-            bot.reply_to(message, "⏳ දැනටමත් posts යැවීමක් ක්‍රියාත්මක වෙමින් පවතී. අවසන් වන තෙක් රැඳී සිටින්න.")
-            return
-        bulk_post_running = True
-
-    worker = threading.Thread(
-        target=run_admin_all_posts,
-        args=(message.chat.id, message.message_id),
-        daemon=True,
-    )
-    worker.start()
+    busy = start_admin_all_posts_job(message.chat.id, message.message_id)
+    if busy:
+        bot.reply_to(message, busy)
 
 
 @bot.message_handler(commands=["start"])
@@ -764,12 +909,12 @@ def handle_incoming_video(message):
         if announced:
             bot.reply_to(
                 message,
-                f"✅ Site එකට upload වුණා & photo එකත් එක්ක <b>{PUBLIC_ANNOUNCE_CHAT_ID}</b> වෙත post කළා!\n🔗 {watch_url}",
+                f"✅ Site එකට upload වුණා & <b>{PUBLIC_ANNOUNCE_CHAT_ID}</b> වෙත post කළා!\n🔗 {watch_url}",
             )
         else:
             bot.reply_to(
                 message,
-                f"✅ Site එකට upload වුණා, ඒත් <b>{PUBLIC_ANNOUNCE_CHAT_ID}</b> වෙත photo announce එක යවන්න බැරි වුණා (<code>DEFAULT_COVER_PHOTO</code> set කරන්න).\n🔗 {watch_url}",
+                f"✅ Site එකට upload වුණා, ඒත් <b>{PUBLIC_ANNOUNCE_CHAT_ID}</b> වෙත announce එක යවන්න බැරි වුණා.\n🔗 {watch_url}",
             )
         print(f"[VIDEO PUBLISHED] key={video_key} announced={announced} -> {PUBLIC_ANNOUNCE_CHAT_ID}")
     except Exception as e:
@@ -818,7 +963,7 @@ def handle_incoming_photo(message):
         if announced:
             bot.reply_to(
                 message,
-                f"✅ Photo එක save වුණා & photo එකත් එක්ක <b>{PUBLIC_ANNOUNCE_CHAT_ID}</b> වෙත post කළා!\n🔗 {watch_url}",
+                f"✅ Photo එක save වුණා & <b>{PUBLIC_ANNOUNCE_CHAT_ID}</b> වෙත post කළා!\n🔗 {watch_url}",
             )
         else:
             bot.reply_to(
